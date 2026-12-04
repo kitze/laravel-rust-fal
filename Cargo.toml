@@ -1,0 +1,24 @@
+[package]
+name = "laravel-rust-fal"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-fal"
+readme = "README.md"
+description = "Privacy-hardened fal.ai async queue client for Laravel for Rust: X-Fal-Store-IO: 0 & lifecycle headers, exponential polling, payload deletion, primary+fallback model chains, offline mock mode, and R2/credits hooks."
+keywords = ["laravel", "fal", "ai", "queue", "media"]
+categories = ["web-programming", "api-bindings"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+tracing = "0.1"
+url = "2.5"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
