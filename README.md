@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-fal
 
-Privacy\-hardened fal\.ai async queue client for Laravel for Rust: X\-Fal\-Store\-IO: 0 & lifecycle headers, exponential polling, payload deletion, primary\+fallback model chains, offline mock mode, and R2/credits hooks\.
+Privacy\-hardened fal\.ai async queue client for Laravel for Rust: X\-Fal\-Store\-IO: 0 &amp; lifecycle headers, exponential polling, payload deletion, primary\+fallback model chains, offline mock mode, and R2/credits hooks\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
