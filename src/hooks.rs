@@ -258,64 +258,76 @@ impl<'a, C: CreditLedgerHook, U: EphemeralUploadCleaner> FalPipelineRunner<'a, C
         F: FnOnce(&ChainOutcome) -> Fut,
         Fut: Future<Output = Result<T, String>>,
     {
-        let reservation_id = self
-            .credits
-            .reserve(&request.hold)
-            .await
-            .map_err(|message| FalError::CreditHook {
-                stage: "reserve",
-                message,
-            })?;
-
         let result: Result<FalPipelineOutcome<T>, FalError> = async {
-            let chain = self
-                .client
-                .execute_model_chain(&request.routes, &request.chain_options)
-                .await?;
+            if request.hold.credits <= 0 {
+                return Err(FalError::InvalidRequest(
+                    "hold.credits must be positive".to_owned(),
+                ));
+            }
 
-            let output = process_output(&chain)
-                .await
-                .map_err(FalError::OutputHandler)?;
-
-            let settlement = CreditSettlement {
-                reservation_id: reservation_id.clone(),
-                route_name: chain.route_name.clone(),
-                endpoint_id: chain.endpoint_id.clone(),
-                fal_request_id: chain.request_id.clone(),
-                cost_usd: chain.estimated_cost_usd,
-                fallback_used: chain.fallback_used,
-            };
-
-            self.credits
-                .commit(&settlement)
+            let reservation_id = self
+                .credits
+                .reserve(&request.hold)
                 .await
                 .map_err(|message| FalError::CreditHook {
-                    stage: "commit",
+                    stage: "reserve",
                     message,
                 })?;
 
-            Ok(FalPipelineOutcome {
-                reservation_id: reservation_id.clone(),
-                chain,
-                output,
-            })
+            let inner: Result<FalPipelineOutcome<T>, FalError> = async {
+                let chain = self
+                    .client
+                    .execute_model_chain(&request.routes, &request.chain_options)
+                    .await?;
+
+                let output = process_output(&chain)
+                    .await
+                    .map_err(FalError::OutputHandler)?;
+
+                let settlement = CreditSettlement {
+                    reservation_id: reservation_id.clone(),
+                    route_name: chain.route_name.clone(),
+                    endpoint_id: chain.endpoint_id.clone(),
+                    fal_request_id: chain.request_id.clone(),
+                    cost_usd: chain.estimated_cost_usd,
+                    fallback_used: chain.fallback_used,
+                };
+
+                self.credits
+                    .commit(&settlement)
+                    .await
+                    .map_err(|message| FalError::CreditHook {
+                        stage: "commit",
+                        message,
+                    })?;
+
+                Ok(FalPipelineOutcome {
+                    reservation_id: reservation_id.clone(),
+                    chain,
+                    output,
+                })
+            }
+            .await;
+
+            if let Err(err) = &inner
+                && let Err(release_err) = self
+                    .credits
+                    .release(&reservation_id, &err.to_string())
+                    .await
+            {
+                tracing::warn!(
+                    reservation_id = %reservation_id,
+                    error = %release_err,
+                    "Failed to release fal credit reservation after error"
+                );
+            }
+
+            inner
         }
         .await;
 
-        if let Err(err) = &result
-            && let Err(release_err) = self
-                .credits
-                .release(&reservation_id, &err.to_string())
-                .await
-        {
-            tracing::warn!(
-                reservation_id = %reservation_id,
-                error = %release_err,
-                "Failed to release fal credit reservation after error"
-            );
-        }
-
-        // Guaranteed ephemeral upload cleanup regardless of success or failure.
+        // Guaranteed ephemeral upload cleanup regardless of success or failure (including
+        // validation and credit reservation failures).
         for key in &request.ephemeral_upload_keys {
             if let Err(cleanup_err) = self.cleaner.delete_upload(key).await {
                 tracing::warn!(

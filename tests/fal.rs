@@ -3,10 +3,11 @@ use std::time::Duration;
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_rust_fal::{
-    ChainOptions, CreditHoldContext, DEFAULT_MOCK_MP4_BYTES, DeletePayloadOutcome, FalClient,
-    FalConfig, FalError, FalMode, FalPipelineRequest, FalPipelineRunner, FalServiceProvider,
-    HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, MockConfig, ModelRoute, PollPolicy,
-    RecordingCreditLedger, RecordingUploadCleaner, extract_video_url,
+    ChainOptions, CreditHoldContext, CreditLedgerHook, CreditSettlement, DEFAULT_MOCK_MP4_BYTES,
+    DeletePayloadOutcome, FalClient, FalConfig, FalError, FalMode, FalPipelineRequest,
+    FalPipelineRunner, FalServiceProvider, HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, HookFuture,
+    MockConfig, ModelRoute, PollPolicy, RecordingCreditLedger, RecordingUploadCleaner,
+    extract_video_url, validate_endpoint_id, validate_request_id,
 };
 use serde_json::json;
 
@@ -369,6 +370,239 @@ async fn mock_mode_and_pipeline_hooks_commit_release_and_always_cleanup_uploads(
     assert_eq!(failing_credits.events()[0], "reserve:usr_2:job_99:5");
     assert!(failing_credits.events()[1].starts_with("release:res_job_99:"));
     assert_eq!(cleaner2.deleted_keys(), vec!["selfies/usr_2/ephemeral.jpg"]);
+
+    Ok(())
+}
+
+struct FailingReserveLedger;
+
+impl CreditLedgerHook for FailingReserveLedger {
+    fn reserve<'a>(&'a self, _ctx: &'a CreditHoldContext) -> HookFuture<'a, Result<String, String>> {
+        Box::pin(async { Err("insufficient credits".to_owned()) })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _settlement: &'a CreditSettlement,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _reason: &'a str,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn validators_reject_dot_segments() {
+    assert!(validate_request_id(".").is_err());
+    assert!(validate_request_id("..").is_err());
+    assert!(validate_request_id("req..1").is_err());
+    assert!(validate_endpoint_id("fal-ai/./swap").is_err());
+    assert!(validate_endpoint_id(".").is_err());
+    assert_eq!(validate_request_id("req_ok-1.2").unwrap(), "req_ok-1.2");
+}
+
+#[laravel::test(app = create_live_app)]
+async fn download_output_blocks_ssrf_and_streams_max_bytes_limit(
+    app: Application,
+) -> laravel::Result<()> {
+    let mut cfg = app.resolve::<FalClient>().await.config().clone();
+    cfg.allow_insecure_host = true;
+    let fal = FalClient::new(cfg);
+
+    // Even with allow_insecure_host = true, non-loopback HTTP/HTTPS metadata & private IPs must be refused.
+    for blocked in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.5/internal.mp4",
+        "http://example.com/insecure.mp4",
+        "https://user:pass@v3.fal.media/files/out.mp4",
+    ] {
+        let err = fal
+            .download_output(blocked, 1024)
+            .await
+            .expect_err("SSRF URL must be rejected");
+        assert!(matches!(err, FalError::InvalidRequest(_)), "url={blocked} err={err:?}");
+    }
+
+    // Loopback HTTP is permitted when allow_insecure_host = true, and max_bytes rejects oversized streams.
+    let _http = client::fake()
+        .with(
+            "http://127.0.0.1:9000/small.bin",
+            client::response().status(200).body(vec![1u8; 16]),
+        )
+        .with(
+            "https://v3.fal.media/files/too-big.bin",
+            client::response().status(200).body(vec![2u8; 64]),
+        );
+
+    let small = fal
+        .download_output("http://127.0.0.1:9000/small.bin", 32)
+        .await
+        .expect("loopback download allowed");
+    assert_eq!(small.len(), 16);
+
+    let too_big = fal
+        .download_output("https://v3.fal.media/files/too-big.bin", 32)
+        .await
+        .expect_err("oversized body must fail");
+    assert!(matches!(
+        too_big,
+        FalError::OutputTooLarge {
+            actual_bytes: 64,
+            max_bytes: 32
+        }
+    ));
+
+    Ok(())
+}
+
+#[laravel::test(app = create_live_app)]
+async fn chain_uses_canonical_submission_urls_tolerates_503_and_cancels_timed_out_primary(
+    app: Application,
+) -> laravel::Result<()> {
+    let http = client::fake()
+        // Primary times out after 1 attempt -> MUST cancel via canonical cancel_url before fallback!
+        .with(
+            "https://queue.fal.run/fal-ai/flux/dev",
+            client::response().status(200).json(json!({
+                "request_id": "req-flux-1",
+                "status_url": "https://queue.fal.run/fal-ai/flux/requests/req-flux-1/status",
+                "response_url": "https://queue.fal.run/fal-ai/flux/requests/req-flux-1",
+                "cancel_url": "https://queue.fal.run/fal-ai/flux/requests/req-flux-1/cancel"
+            })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/flux/requests/req-flux-1/status?logs=0",
+            client::response()
+                .status(200)
+                .json(json!({ "status": "IN_PROGRESS" })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/flux/requests/req-flux-1/cancel",
+            client::response().status(200).json(json!({ "status": "CANCELED" })),
+        )
+        .with(
+            "https://api.fal.ai/v1/models/requests/req-flux-1/payloads",
+            client::response().status(200).json(json!({ "deleted": true })),
+        )
+        // Fallback hits a transient 503 on poll 1, then succeeds on poll 2!
+        .with(
+            "https://queue.fal.run/fal-ai/flux/schnell",
+            client::response().status(200).json(json!({
+                "request_id": "req-flux-2",
+                "status_url": "https://queue.fal.run/fal-ai/flux/requests/req-flux-2/status",
+                "response_url": "https://queue.fal.run/fal-ai/flux/requests/req-flux-2"
+            })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/flux/requests/req-flux-2/status?logs=0",
+            client::sequence()
+                .push(client::response().status(503).body("temporary overload"))
+                .push(client::response().status(200).json(json!({ "status": "COMPLETED" }))),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/flux/requests/req-flux-2",
+            client::response()
+                .status(200)
+                .json(json!({ "images": [{ "url": "https://v3.fal.media/out.png" }] })),
+        )
+        .with(
+            "https://api.fal.ai/v1/models/requests/req-flux-2/payloads",
+            client::response().status(200).json(json!({ "deleted": true })),
+        );
+
+    let fal = app.resolve::<FalClient>().await;
+    let routes = vec![
+        ModelRoute::new("primary", "fal-ai/flux/dev", json!({}))
+            .with_poll_policy(
+                PollPolicy::default()
+                    .with_delays(Duration::from_millis(1), Duration::from_millis(2))
+                    .with_max_attempts(1),
+            ),
+        ModelRoute::new("fallback", "fal-ai/flux/schnell", json!({}))
+            .with_poll_policy(
+                PollPolicy::default()
+                    .with_delays(Duration::from_millis(1), Duration::from_millis(2))
+                    .with_timeout(Duration::MAX),
+            ),
+    ];
+
+    let outcome = fal
+        .execute_model_chain(&routes, &ChainOptions::default())
+        .await
+        .expect("fallback succeeds after transient 503 and Duration::MAX timeout");
+    assert_eq!(outcome.route_name, "fallback");
+    assert!(outcome.fallback_used);
+    assert_eq!(outcome.attempts, 2);
+
+    // Primary must have been cancelled via its canonical subpath-free cancel_url!
+    let recorded = http.recorded();
+    assert!(recorded.iter().any(|(req, _)| {
+        req.url() == "https://queue.fal.run/fal-ai/flux/requests/req-flux-1/cancel"
+    }));
+
+    Ok(())
+}
+
+#[laravel::test(app = create_mock_app)]
+async fn pipeline_cleans_up_ephemeral_uploads_on_reserve_failure_and_rejects_non_positive_credits(
+    _app: Application,
+) -> laravel::Result<()> {
+    let fal = FalClient::mock_with(MockConfig::default());
+
+    // 1. Reserve failure must STILL clean up ephemeral uploads.
+    let cleaner1 = RecordingUploadCleaner::default();
+    let runner1 = FalPipelineRunner::new(&fal, &FailingReserveLedger, &cleaner1);
+    let err1 = runner1
+        .run(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u1".into(),
+                    job_id: "j1".into(),
+                    credits: 10,
+                    idempotency_key: "k1".into(),
+                },
+                routes: vec![ModelRoute::new("wan", "fal-ai/wan/swap", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["selfies/u1/fail.jpg".into()],
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .expect_err("reserve failure must fail");
+    assert!(matches!(err1, FalError::CreditHook { stage: "reserve", .. }));
+    assert_eq!(cleaner1.deleted_keys(), vec!["selfies/u1/fail.jpg"]);
+
+    // 2. Non-positive hold.credits is rejected before touching ledger AND still cleans uploads.
+    let ledger = RecordingCreditLedger::new();
+    let cleaner2 = RecordingUploadCleaner::default();
+    let runner2 = FalPipelineRunner::new(&fal, &ledger, &cleaner2);
+    let err2 = runner2
+        .run(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u2".into(),
+                    job_id: "j2".into(),
+                    credits: -5,
+                    idempotency_key: "k2".into(),
+                },
+                routes: vec![ModelRoute::new("wan", "fal-ai/wan/swap", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["selfies/u2/neg.jpg".into()],
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .expect_err("negative credits must be rejected");
+    assert!(matches!(err2, FalError::InvalidRequest(_)));
+    assert!(ledger.events().is_empty());
+    assert_eq!(cleaner2.deleted_keys(), vec!["selfies/u2/neg.jpg"]);
 
     Ok(())
 }

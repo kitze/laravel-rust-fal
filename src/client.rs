@@ -5,12 +5,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use laravel::http::client::{Client, PendingRequest};
+use laravel::stream::StreamExt;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::{
     FalConfig, FalMode, HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, MockConfig, PollPolicy,
-    PrivacyPolicy,
+    PrivacyPolicy, is_loopback, is_non_public_host,
 };
 use crate::error::FalError;
 use crate::types::{
@@ -287,20 +288,134 @@ impl FalClient {
         request_id: &str,
         policy: &PollPolicy,
     ) -> Result<FalJobOutput, FalError> {
+        self.poll_loop(endpoint_id, request_id, None, None, policy)
+            .await
+    }
+
+    /// Polls a [`QueueSubmission`] until `COMPLETED`, honoring fal.ai's canonical same-origin
+    /// `status_url` / `response_url` when present (required for subpath models like
+    /// `fal-ai/flux/dev`) while falling back cleanly to constructed queue paths.
+    pub async fn poll_submission(
+        &self,
+        endpoint_id: &str,
+        submission: &QueueSubmission,
+        policy: &PollPolicy,
+    ) -> Result<FalJobOutput, FalError> {
+        self.poll_loop(
+            endpoint_id,
+            &submission.request_id,
+            submission.status_url.as_deref(),
+            submission.response_url.as_deref(),
+            policy,
+        )
+        .await
+    }
+
+    async fn poll_loop(
+        &self,
+        endpoint_id: &str,
+        request_id: &str,
+        status_url_hint: Option<&str>,
+        response_url_hint: Option<&str>,
+        policy: &PollPolicy,
+    ) -> Result<FalJobOutput, FalError> {
+        const MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 5;
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
         let started = Instant::now();
-        let deadline = started + policy.timeout;
+        let deadline_std = started
+            .checked_add(policy.timeout)
+            .unwrap_or_else(|| started + Duration::from_secs(86_400));
+        let deadline = tokio::time::Instant::from_std(deadline_std);
         let mut attempts: u32 = 0;
+        let mut consecutive_transient_errors: u32 = 0;
 
         loop {
+            if attempts > 0 && tokio::time::Instant::now() >= deadline {
+                return Err(FalError::Timeout {
+                    endpoint_id: endpoint.to_owned(),
+                    request_id: req_id.to_owned(),
+                    attempts,
+                });
+            }
+
             attempts += 1;
-            let status_resp = self.status(endpoint, req_id, policy.include_logs).await?;
+            let status_fut = self.status_with_url_hint(
+                endpoint,
+                req_id,
+                policy.include_logs,
+                status_url_hint,
+            );
+            let status_resp = match tokio::time::timeout_at(deadline, status_fut).await {
+                Ok(Ok(resp)) => {
+                    consecutive_transient_errors = 0;
+                    resp
+                }
+                Ok(Err(err)) if is_transient_poll_error(&err) => {
+                    consecutive_transient_errors += 1;
+                    if consecutive_transient_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        endpoint_id = %endpoint,
+                        request_id = %req_id,
+                        attempt = attempts,
+                        error = %err,
+                        "Transient fal status poll error; retrying within backoff policy"
+                    );
+                    if let Some(max_attempts) = policy.max_attempts
+                        && attempts >= max_attempts
+                    {
+                        return Err(FalError::Timeout {
+                            endpoint_id: endpoint.to_owned(),
+                            request_id: req_id.to_owned(),
+                            attempts,
+                        });
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(FalError::Timeout {
+                            endpoint_id: endpoint.to_owned(),
+                            request_id: req_id.to_owned(),
+                            attempts,
+                        });
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let delay = policy.delay_for_attempt(attempts - 1).min(remaining);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    return Err(FalError::Timeout {
+                        endpoint_id: endpoint.to_owned(),
+                        request_id: req_id.to_owned(),
+                        attempts,
+                    });
+                }
+            };
 
             match status_resp.status {
                 QueueStatus::Completed => {
-                    let data = self.result(endpoint, req_id).await?;
+                    let result_url_hint = status_resp
+                        .response_url
+                        .as_deref()
+                        .or(response_url_hint);
+                    let result_fut = self.result_with_url_hint(endpoint, req_id, result_url_hint);
+                    let data = match tokio::time::timeout_at(deadline, result_fut).await {
+                        Ok(Ok(data)) => data,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err(FalError::Timeout {
+                                endpoint_id: endpoint.to_owned(),
+                                request_id: req_id.to_owned(),
+                                attempts,
+                            });
+                        }
+                    };
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     return Ok(FalJobOutput {
@@ -330,7 +445,7 @@ impl FalClient {
                             attempts,
                         });
                     }
-                    let now = Instant::now();
+                    let now = tokio::time::Instant::now();
                     if now >= deadline {
                         return Err(FalError::Timeout {
                             endpoint_id: endpoint.to_owned(),
@@ -340,6 +455,13 @@ impl FalClient {
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     let delay = policy.delay_for_attempt(attempts - 1).min(remaining);
+                    if delay >= remaining {
+                        return Err(FalError::Timeout {
+                            endpoint_id: endpoint.to_owned(),
+                            request_id: req_id.to_owned(),
+                            attempts,
+                        });
+                    }
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
@@ -348,8 +470,101 @@ impl FalClient {
         }
     }
 
+    async fn status_with_url_hint(
+        &self,
+        endpoint: &str,
+        req_id: &str,
+        include_logs: bool,
+        status_url_hint: Option<&str>,
+    ) -> Result<QueueStatusResponse, FalError> {
+        if self.mode() == FalMode::Mock {
+            return self.status(endpoint, req_id, include_logs).await;
+        }
+        let (queue_base, api_key) = self.ready_queue()?;
+        let logs_flag = if include_logs { "1" } else { "0" };
+        let url = match status_url_hint.and_then(|u| validate_same_origin_url(&queue_base, u)) {
+            Some(mut parsed) => {
+                // Preserve canonical fal status_url path while setting logs=0/1 cleanly.
+                let existing_pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| k != "logs")
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                {
+                    let mut qp = parsed.query_pairs_mut();
+                    qp.clear();
+                    for (k, v) in existing_pairs {
+                        qp.append_pair(&k, &v);
+                    }
+                    qp.append_pair("logs", logs_flag);
+                }
+                parsed.into()
+            }
+            None => format!("{queue_base}/{endpoint}/requests/{req_id}/status?logs={logs_flag}"),
+        };
+
+        let response = self
+            .with_privacy_and_auth(HTTP_CLIENT.get(url), api_key)
+            .timeout(self.config.http_timeout())
+            .send()
+            .await
+            .map_err(|err| FalError::Http(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        let text = response.text();
+        if !(200..300).contains(&status) {
+            return Err(FalError::Api {
+                status_code: status,
+                message: truncate_body(&text),
+            });
+        }
+
+        serde_json::from_str(&text).map_err(|err| FalError::Api {
+            status_code: status,
+            message: format!("Invalid fal status response JSON: {err}"),
+        })
+    }
+
+    async fn result_with_url_hint(
+        &self,
+        endpoint: &str,
+        req_id: &str,
+        response_url_hint: Option<&str>,
+    ) -> Result<Value, FalError> {
+        if self.mode() == FalMode::Mock {
+            return self.result(endpoint, req_id).await;
+        }
+        let (queue_base, api_key) = self.ready_queue()?;
+        let url = match response_url_hint.and_then(|u| validate_same_origin_url(&queue_base, u)) {
+            Some(parsed) => parsed.into(),
+            None => format!("{queue_base}/{endpoint}/requests/{req_id}"),
+        };
+
+        let response = self
+            .with_privacy_and_auth(HTTP_CLIENT.get(url), api_key)
+            .timeout(self.config.http_timeout())
+            .send()
+            .await
+            .map_err(|err| FalError::Http(err.to_string()))?;
+
+        let status = response.status().as_u16();
+        let text = response.text();
+        if !(200..300).contains(&status) {
+            return Err(FalError::Api {
+                status_code: status,
+                message: truncate_body(&text),
+            });
+        }
+
+        serde_json::from_str(&text).map_err(|err| FalError::Api {
+            status_code: status,
+            message: format!("Invalid fal result response JSON: {err}"),
+        })
+    }
+
     /// Downloads generated media bytes from a fal output URL, enforcing an upper `max_bytes` cap
-    /// (and returning deterministic `MockConfig::fixture_bytes` in [`FalMode::Mock`]).
+    /// while streaming (never buffering unbounded responses into memory) and rejecting non-public
+    /// / insecure SSRF destinations.
     pub async fn download_output(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FalError> {
         if self.mode() == FalMode::Mock {
             self.sleep_mock_delay().await;
@@ -364,11 +579,37 @@ impl FalClient {
         }
 
         let trimmed = url.trim();
+        if trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(FalError::InvalidRequest(
+                "Output URL must not contain control characters or whitespace.".to_owned(),
+            ));
+        }
         let parsed = Url::parse(trimmed)
             .map_err(|err| FalError::InvalidRequest(format!("Invalid output URL: {err}")))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(FalError::InvalidRequest(
+                "Output URL must not embed credentials.".to_owned(),
+            ));
+        }
+        if parsed.host_str().is_none() {
+            return Err(FalError::InvalidRequest(
+                "Output URL must include a host.".to_owned(),
+            ));
+        }
+
+        let allow_loopback = self.config.allow_insecure_host && is_loopback(&parsed);
         match parsed.scheme() {
-            "https" => {}
-            "http" if self.config.allow_insecure_host => {}
+            "https" => {
+                if is_non_public_host(&parsed) && !allow_loopback {
+                    return Err(FalError::InvalidRequest(
+                        "Refused to download output from a non-public host.".to_owned(),
+                    ));
+                }
+            }
+            "http" if allow_loopback => {}
             other => {
                 return Err(FalError::InvalidRequest(format!(
                     "Refused to download non-HTTPS output URL scheme '{other}'."
@@ -376,33 +617,82 @@ impl FalClient {
             }
         }
 
-        let response = HTTP_CLIENT
-            .get(trimmed)
-            .timeout(self.config.http_timeout())
-            .send()
+        let timeout = self.config.http_timeout();
+        let download_fut = async {
+            let response = HTTP_CLIENT
+                .get(parsed.as_str())
+                .timeout(timeout)
+                .stream()
+                .await
+                .map_err(|err| FalError::Http(err.to_string()))?;
+
+            let status = response.status().as_u16();
+            if !(200..300).contains(&status) {
+                let mut err_buf = Vec::new();
+                let mut chunks = response.chunks();
+                while let Some(chunk) = chunks.next().await {
+                    let chunk = chunk.map_err(|err| FalError::Http(err.to_string()))?;
+                    let remaining = 4096usize.saturating_sub(err_buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    err_buf.extend_from_slice(&chunk[..take]);
+                    if err_buf.len() >= 4096 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&err_buf);
+                return Err(FalError::Api {
+                    status_code: status,
+                    message: truncate_body(&text),
+                });
+            }
+
+            if let Some(content_len) = response
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                && content_len > max_bytes
+            {
+                return Err(FalError::OutputTooLarge {
+                    actual_bytes: content_len,
+                    max_bytes,
+                });
+            }
+
+            let mut out = Vec::new();
+            let mut chunks = response.chunks();
+            while let Some(chunk) = chunks.next().await {
+                let chunk = chunk.map_err(|err| FalError::Http(err.to_string()))?;
+                let next_len = out.len().saturating_add(chunk.len());
+                if next_len > max_bytes {
+                    return Err(FalError::OutputTooLarge {
+                        actual_bytes: next_len,
+                        max_bytes,
+                    });
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        };
+
+        tokio::time::timeout(timeout, download_fut)
             .await
-            .map_err(|err| FalError::Http(err.to_string()))?;
-
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(FalError::Api {
-                status_code: status,
-                message: truncate_body(&response.text()),
-            });
-        }
-
-        let bytes = response.bytes().to_vec();
-        if bytes.len() > max_bytes {
-            return Err(FalError::OutputTooLarge {
-                actual_bytes: bytes.len(),
-                max_bytes,
-            });
-        }
-        Ok(bytes)
+            .map_err(|_| FalError::Http(format!("download timed out after {}s", timeout.as_secs())))?
     }
 
     /// Cancels an in-flight queue request via `PUT {queue_base_url}/{endpoint_id}/requests/{request_id}/cancel`.
     pub async fn cancel(&self, endpoint_id: &str, request_id: &str) -> Result<(), FalError> {
+        self.cancel_with_url_hint(endpoint_id, request_id, None)
+            .await
+    }
+
+    async fn cancel_with_url_hint(
+        &self,
+        endpoint_id: &str,
+        request_id: &str,
+        cancel_url_hint: Option<&str>,
+    ) -> Result<(), FalError> {
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
@@ -412,7 +702,10 @@ impl FalClient {
         }
 
         let (queue_base, api_key) = self.ready_queue()?;
-        let url = format!("{queue_base}/{endpoint}/requests/{req_id}/cancel");
+        let url = match cancel_url_hint.and_then(|u| validate_same_origin_url(&queue_base, u)) {
+            Some(parsed) => parsed.into(),
+            None => format!("{queue_base}/{endpoint}/requests/{req_id}/cancel"),
+        };
         let response = self
             .with_privacy_and_auth(HTTP_CLIENT.put(url), api_key)
             .timeout(self.config.http_timeout())
@@ -495,15 +788,37 @@ impl FalClient {
 
         for (index, route) in routes.iter().enumerate() {
             let mut submitted_request_id: Option<String> = None;
+            let mut submitted_cancel_url: Option<String> = None;
             let poll_policy = route.poll_policy.as_ref().unwrap_or(&default_policy);
 
             let attempt_res = async {
                 let submission = self.submit(&route.endpoint_id, &route.input).await?;
                 submitted_request_id = Some(submission.request_id.clone());
-                self.poll_until_ready(&route.endpoint_id, &submission.request_id, poll_policy)
+                submitted_cancel_url = submission.cancel_url.clone();
+                self.poll_submission(&route.endpoint_id, &submission, poll_policy)
                     .await
             }
             .await;
+
+            // Cancel still-running jobs (timeout / transport / API poll errors) BEFORE falling
+            // back to another route so fal.ai does not continue running and double-billing both.
+            if let Err(ref err) = attempt_res
+                && matches!(
+                    err,
+                    FalError::Timeout { .. } | FalError::Http(_) | FalError::Api { .. }
+                )
+                && let Some(ref req_id) = submitted_request_id
+                && let Err(cancel_err) = self
+                    .cancel_with_url_hint(&route.endpoint_id, req_id, submitted_cancel_url.as_deref())
+                    .await
+            {
+                tracing::warn!(
+                    route = %route.name,
+                    request_id = %req_id,
+                    error = %cancel_err,
+                    "Failed to cancel timed-out/aborted fal job before fallback"
+                );
+            }
 
             if options.cleanup_request_payloads
                 && let Some(ref req_id) = submitted_request_id
@@ -606,6 +921,9 @@ pub fn validate_endpoint_id(raw: &str) -> Result<&str, FalError> {
     }
     if trimmed.contains("..")
         || trimmed.contains("//")
+        || trimmed
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
@@ -625,15 +943,44 @@ pub fn validate_request_id(raw: &str) -> Result<&str, FalError> {
             "request_id must be non-empty and at most 160 characters.".to_owned(),
         ));
     }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(FalError::InvalidRequest(format!(
             "request_id '{trimmed}' contains invalid characters."
         )));
     }
     Ok(trimmed)
+}
+
+fn is_transient_poll_error(err: &FalError) -> bool {
+    matches!(
+        err,
+        FalError::Http(_)
+            | FalError::Api {
+                status_code: 408 | 429 | 500..=599,
+                ..
+            }
+    )
+}
+
+fn validate_same_origin_url(base_url: &str, candidate: &str) -> Option<Url> {
+    let base = Url::parse(base_url).ok()?;
+    let parsed = Url::parse(candidate.trim()).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.scheme() != base.scheme()
+        || parsed.host_str() != base.host_str()
+        || parsed.port_or_known_default() != base.port_or_known_default()
+    {
+        return None;
+    }
+    Some(parsed)
 }
 
 /// Helper to extract a video URL from standard fal.ai video outputs (`{"video":{"url":"..."}}`).
