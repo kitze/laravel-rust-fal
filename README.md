@@ -201,7 +201,7 @@ Privacy\-hardened fal\.ai async queue client for Laravel for Rust: X\-Fal\-Store
 
 # laravel-rust-fal
 
-Privacy-hardened **fal.ai async queue client** (`queue.fal.run` + `api.fal.ai/v1`) for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Privacy-hardened **fal.ai async queue client** (`queue.fal.run` + `api.fal.ai/v1`) for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
