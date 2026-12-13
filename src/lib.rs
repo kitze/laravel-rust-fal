@@ -29,19 +29,20 @@ pub use crate::client::{
 };
 pub use crate::config::{
     DEFAULT_FAL_API_BASE_URL, DEFAULT_FAL_QUEUE_BASE_URL, DEFAULT_HTTP_TIMEOUT_SECS,
-    DEFAULT_JOB_TIMEOUT_SECS, DEFAULT_MOCK_MP4_BYTES, DEFAULT_OBJECT_LIFECYCLE_SECS,
-    DEFAULT_POLL_INITIAL_MS, DEFAULT_POLL_MAX_MS, FalConfig, FalMode, HEADER_OBJECT_LIFECYCLE,
-    HEADER_STORE_IO, MockConfig, PollPolicy, PrivacyPolicy,
+    DEFAULT_JOB_TIMEOUT_SECS, DEFAULT_MOCK_MP4_BYTES, DEFAULT_MOCK_PNG_BYTES,
+    DEFAULT_OBJECT_LIFECYCLE_SECS, DEFAULT_POLL_INITIAL_MS, DEFAULT_POLL_MAX_MS, FalConfig,
+    FalMode, HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, MockConfig, PollPolicy, PrivacyPolicy,
 };
 pub use crate::error::FalError;
 pub use crate::hooks::{
-    CreditHoldContext, CreditLedgerHook, CreditSettlement, EphemeralUploadCleaner,
-    FalPipelineOutcome, FalPipelineRequest, FalPipelineRunner, HookFuture, NoopCreditLedger,
-    NoopUploadCleaner, RecordingCreditLedger, RecordingUploadCleaner,
+    CleanupReport, CreditCommitError, CreditHoldContext, CreditLedgerHook, CreditSettlement,
+    EphemeralUploadCleaner, FalPipelineOutcome, FalPipelineRequest, FalPipelineRunner, HookFuture,
+    NoopCreditLedger, NoopUploadCleaner, OwnedFalPipelineRunner, RecordingCreditLedger,
+    RecordingUploadCleaner,
 };
 pub use crate::types::{
-    ChainOptions, ChainOutcome, DeletePayloadOutcome, FalJobOutput, ModelRoute, QueueLogEntry,
-    QueueStatus, QueueStatusResponse, QueueSubmission, RouteAttempt,
+    CancelOutcome, ChainOptions, ChainOutcome, DeletePayloadOutcome, FalJobOutput, ModelRoute,
+    QueueLogEntry, QueueStatus, QueueStatusResponse, QueueSubmission, RouteAttempt,
 };
 
 /// Registers [`FalConfig`] discovery and a singleton [`FalClient`] in the Laravel container.
@@ -55,7 +56,7 @@ impl ServiceProvider for FalServiceProvider {
     fn register(&self, app: &mut Registrar) {
         app.singleton(async |app| {
             let cfg = app.config().section::<FalConfig>().clone();
-            Ok(FalClient::new(cfg))
+            FalClient::try_new(cfg).map_err(laravel::Error::from)
         });
     }
 }

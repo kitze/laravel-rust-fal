@@ -52,10 +52,27 @@ pub struct QueueStatusResponse {
     pub queue_position: Option<u64>,
     #[serde(default)]
     pub response_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub logs: Vec<QueueLogEntry>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Outcome of calling `PUT queue.fal.run/{endpoint_id}/requests/{request_id}/cancel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// The cancellation request was accepted (`2xx`).
+    Cancelled,
+    /// The provider confirmed the job was already terminal (completed, cancelled, or not found).
+    AlreadyTerminal,
 }
 
 /// Final output returned by [`crate::FalClient::poll_until_ready`].

@@ -17,11 +17,20 @@ pub const DEFAULT_POLL_MAX_MS: u64 = 5000;
 pub const HEADER_STORE_IO: &str = "X-Fal-Store-IO";
 pub const HEADER_OBJECT_LIFECYCLE: &str = "X-Fal-Object-Lifecycle-Preference";
 
-/// Minimal deterministic MP4 header fixture (`ftypisom` box) returned in offline mock mode so
-/// downstream video/GIF pipelines can run without spending fal.ai credits.
+/// Minimal deterministic transport-only MP4 header fixture (`ftypisom` box) returned in offline
+/// mock mode for video downloads.
 pub const DEFAULT_MOCK_MP4_BYTES: &[u8] = &[
     0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0x00, 0x00, 0x02, 0x00,
     b'i', b's', b'o', b'm', b'm', b'p', b'4', b'1',
+];
+
+/// Valid 1x1 transparent PNG image fixture returned in offline mock mode for `.png` downloads.
+pub const DEFAULT_MOCK_PNG_BYTES: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE,
+    0x42, 0x60, 0x82,
 ];
 
 /// Operating mode for [`crate::FalClient`].
@@ -36,13 +45,25 @@ pub enum FalMode {
 }
 
 impl FalMode {
+    /// Strictly parses `FAL_MODE`, accepting only `"live"` or `"mock"` (case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string for empty or unrecognized mode values so typos never silently
+    /// trigger billable live requests.
+    pub fn try_parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "live" => Ok(Self::Live),
+            "mock" => Ok(Self::Mock),
+            other => Err(format!(
+                "Invalid FAL_MODE '{other}'; expected 'live' or 'mock'."
+            )),
+        }
+    }
+
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("mock") {
-            Self::Mock
-        } else {
-            Self::Live
-        }
+        Self::try_parse(raw).unwrap_or(Self::Live)
     }
 }
 
@@ -128,7 +149,11 @@ impl PollPolicy {
 
     #[must_use]
     pub fn with_backoff_multiplier(mut self, multiplier: f64) -> Self {
-        self.backoff_multiplier = multiplier.clamp(1.0, 4.0);
+        self.backoff_multiplier = if multiplier.is_finite() {
+            multiplier.clamp(1.0, 4.0)
+        } else {
+            1.5
+        };
         self
     }
 
@@ -145,16 +170,32 @@ impl PollPolicy {
     }
 
     #[must_use]
+    pub(crate) fn normalized_max_attempts(&self) -> Option<u32> {
+        self.max_attempts.map(|m| m.max(1))
+    }
+
+    #[must_use]
     pub(crate) fn delay_for_attempt(&self, attempt_zero_based: u32) -> Duration {
-        let base_ms = self.initial_delay.as_millis() as f64;
-        let max_ms = self
-            .max_delay
-            .as_millis()
-            .max(self.initial_delay.as_millis()) as f64;
-        let mult = self.backoff_multiplier.clamp(1.0, 4.0);
+        const ZERO_FALLBACK_DELAY: Duration = Duration::from_millis(1);
+        const MIN_SUBMS_DELAY: Duration = Duration::from_micros(100);
+        const MAX_CAP_DELAY: Duration = Duration::from_secs(60);
+
+        let base = if self.initial_delay.is_zero() {
+            ZERO_FALLBACK_DELAY
+        } else {
+            self.initial_delay.clamp(MIN_SUBMS_DELAY, MAX_CAP_DELAY)
+        };
+        let max_delay = self.max_delay.clamp(base, MAX_CAP_DELAY);
+        let mult = if self.backoff_multiplier.is_finite() {
+            self.backoff_multiplier.clamp(1.0, 4.0)
+        } else {
+            1.5
+        };
         let factor = mult.powi(i32::try_from(attempt_zero_based.min(20)).unwrap_or(20));
-        let computed = (base_ms * factor).min(max_ms).max(0.0);
-        Duration::from_millis(computed as u64)
+        let computed_secs = (base.as_secs_f64() * factor)
+            .min(max_delay.as_secs_f64())
+            .max(base.as_secs_f64());
+        Duration::from_secs_f64(computed_secs)
     }
 }
 
@@ -355,6 +396,15 @@ impl FalConfig {
     #[must_use]
     pub fn parsed_mode(&self) -> FalMode {
         FalMode::parse(&self.mode)
+    }
+
+    /// Strictly validates `self.mode` (`"live"` or `"mock"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string when `FAL_MODE` is empty or unrecognized.
+    pub fn validated_mode(&self) -> Result<FalMode, String> {
+        FalMode::try_parse(&self.mode)
     }
 
     #[must_use]

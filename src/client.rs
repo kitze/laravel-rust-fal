@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -10,23 +10,34 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::config::{
-    FalConfig, FalMode, HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, MockConfig, PollPolicy,
-    PrivacyPolicy, is_loopback, is_non_public_host,
+    DEFAULT_MOCK_MP4_BYTES, DEFAULT_MOCK_PNG_BYTES, FalConfig, FalMode, HEADER_OBJECT_LIFECYCLE,
+    HEADER_STORE_IO, MockConfig, PollPolicy, PrivacyPolicy, is_loopback, is_non_public_host,
 };
 use crate::error::FalError;
 use crate::types::{
-    ChainOptions, ChainOutcome, DeletePayloadOutcome, FalJobOutput, ModelRoute, QueueStatus,
-    QueueStatusResponse, QueueSubmission, RouteAttempt,
+    CancelOutcome, ChainOptions, ChainOutcome, DeletePayloadOutcome, FalJobOutput, ModelRoute,
+    QueueStatus, QueueStatusResponse, QueueSubmission, RouteAttempt,
 };
 
 static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
+const MAX_MOCK_HISTORY: usize = 1024;
+const MAX_MOCK_JOBS: usize = 1024;
+
+#[derive(Debug, Clone)]
+struct MockJob {
+    endpoint_id: String,
+    poll_count: u32,
+    status: QueueStatus,
+    cancelled: bool,
+}
+
 #[derive(Debug, Default)]
 struct MockState {
     seq: AtomicU64,
-    /// request_id -> (endpoint_id, poll_count)
-    jobs: Mutex<HashMap<String, (String, u32)>>,
-    deleted_requests: Mutex<Vec<String>>,
+    jobs: Mutex<HashMap<String, MockJob>>,
+    job_order: Mutex<VecDeque<String>>,
+    deleted_requests: Mutex<VecDeque<String>>,
 }
 
 /// Privacy-hardened fal.ai async queue HTTP client (`queue.fal.run` + `api.fal.ai/v1`).
@@ -68,6 +79,16 @@ impl FalClient {
         }
     }
 
+    /// Validates `config` (including `FAL_MODE`) and constructs a new [`FalClient`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FalError::InvalidConfig`] if `FAL_MODE` is not `"live"` or `"mock"`.
+    pub fn try_new(config: FalConfig) -> Result<Self, FalError> {
+        config.validated_mode().map_err(FalError::InvalidConfig)?;
+        Ok(Self::new(config))
+    }
+
     /// Creates a deterministic offline mock client with custom [`MockConfig`].
     #[must_use]
     pub fn mock_with(mock_config: MockConfig) -> Self {
@@ -95,19 +116,57 @@ impl FalClient {
         self.config.parsed_mode()
     }
 
+    fn validated_mode(&self) -> Result<FalMode, FalError> {
+        self.config
+            .validated_mode()
+            .map_err(FalError::InvalidConfig)
+    }
+
     #[must_use]
     pub fn privacy_policy(&self) -> PrivacyPolicy {
         self.config.privacy_policy()
     }
 
-    /// Returns the list of request IDs whose payloads were deleted while running in mock mode.
+    /// Returns the list of request IDs whose payloads were deleted while running in mock mode
+    /// (bounded to the most recent 1024 entries).
     #[must_use]
     pub fn mock_deleted_requests(&self) -> Vec<String> {
         self.mock_state
             .deleted_requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns the number of currently tracked mock jobs.
+    #[must_use]
+    pub fn mock_active_job_count(&self) -> usize {
+        self.mock_state
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Clears all tracked mock jobs and deletion history.
+    pub fn reset_mock_state(&self) {
+        self.mock_state
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.mock_state
+            .job_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.mock_state
+            .deleted_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Submits a job to `POST {queue_base_url}/{endpoint_id}` with mandatory privacy headers.
@@ -116,9 +175,10 @@ impl FalClient {
         endpoint_id: &str,
         input: &Value,
     ) -> Result<QueueSubmission, FalError> {
+        let mode = self.validated_mode()?;
         let endpoint = validate_endpoint_id(endpoint_id)?;
 
-        if self.mode() == FalMode::Mock {
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
             if let Some(reason) = self.mock_config.failing_endpoints.get(endpoint) {
                 return Err(FalError::JobFailed {
@@ -129,11 +189,35 @@ impl FalClient {
             }
             let seq = self.mock_state.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let request_id = format!("{}-{seq}", self.mock_config.request_id_prefix);
-            self.mock_state
-                .jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(request_id.clone(), (endpoint.to_owned(), 0));
+            {
+                let mut jobs = self
+                    .mock_state
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut order = self
+                    .mock_state
+                    .job_order
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while jobs.len() >= MAX_MOCK_JOBS {
+                    if let Some(oldest) = order.pop_front() {
+                        jobs.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                jobs.insert(
+                    request_id.clone(),
+                    MockJob {
+                        endpoint_id: endpoint.to_owned(),
+                        poll_count: 0,
+                        status: QueueStatus::InQueue,
+                        cancelled: false,
+                    },
+                );
+                order.push_back(request_id.clone());
+            }
             return Ok(QueueSubmission {
                 request_id: request_id.clone(),
                 status: Some(QueueStatus::InQueue),
@@ -158,7 +242,10 @@ impl FalClient {
             .json(input)
             .send()
             .await
-            .map_err(|err| FalError::Http(err.to_string()))?;
+            .map_err(|err| FalError::SubmissionOutcomeUnknown {
+                endpoint_id: endpoint.to_owned(),
+                message: format!("submission transport error: {err}"),
+            })?;
 
         let status = response.status().as_u16();
         let text = response.text();
@@ -169,9 +256,9 @@ impl FalClient {
             });
         }
 
-        serde_json::from_str(&text).map_err(|err| FalError::Api {
-            status_code: status,
-            message: format!("Invalid fal submit response JSON: {err}"),
+        serde_json::from_str(&text).map_err(|err| FalError::SubmissionOutcomeUnknown {
+            endpoint_id: endpoint.to_owned(),
+            message: format!("Invalid fal submit response JSON (HTTP {status}): {err}"),
         })
     }
 
@@ -182,36 +269,52 @@ impl FalClient {
         request_id: &str,
         include_logs: bool,
     ) -> Result<QueueStatusResponse, FalError> {
+        let mode = self.validated_mode()?;
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
-        if self.mode() == FalMode::Mock {
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
-            let poll_num = {
+            let (status, error) = {
                 let mut jobs = self
                     .mock_state
                     .jobs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = jobs
-                    .entry(req_id.to_owned())
-                    .or_insert_with(|| (endpoint.to_owned(), 0));
-                entry.1 += 1;
-                entry.1
+                let Some(job) = jobs.get_mut(req_id) else {
+                    return Err(FalError::Api {
+                        status_code: 404,
+                        message: format!("Mock request '{req_id}' not found."),
+                    });
+                };
+                if job.endpoint_id != endpoint {
+                    return Err(FalError::Api {
+                        status_code: 404,
+                        message: format!(
+                            "Mock request '{req_id}' does not belong to endpoint '{endpoint}'."
+                        ),
+                    });
+                }
+                if job.cancelled {
+                    (QueueStatus::Failed, Some("request cancelled".to_owned()))
+                } else {
+                    job.poll_count += 1;
+                    if job.poll_count <= self.mock_config.polls_before_complete {
+                        job.status = QueueStatus::InProgress;
+                    } else {
+                        job.status = QueueStatus::Completed;
+                    }
+                    (job.status.clone(), None)
+                }
             };
 
-            let status = if poll_num <= self.mock_config.polls_before_complete {
-                QueueStatus::InProgress
-            } else {
-                QueueStatus::Completed
-            };
             return Ok(QueueStatusResponse {
                 status,
                 request_id: Some(req_id.to_owned()),
                 queue_position: Some(0),
                 response_url: Some(format!("mock://queue.fal.run/{endpoint}/requests/{req_id}")),
                 logs: Vec::new(),
-                error: None,
+                error,
             });
         }
 
@@ -242,11 +345,45 @@ impl FalClient {
 
     /// Fetches the completed job JSON payload via `GET {queue_base_url}/{endpoint_id}/requests/{request_id}`.
     pub async fn result(&self, endpoint_id: &str, request_id: &str) -> Result<Value, FalError> {
+        let mode = self.validated_mode()?;
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
-        if self.mode() == FalMode::Mock {
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
+            {
+                let jobs = self
+                    .mock_state
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(job) = jobs.get(req_id) else {
+                    return Err(FalError::Api {
+                        status_code: 404,
+                        message: format!("Mock request '{req_id}' not found."),
+                    });
+                };
+                if job.endpoint_id != endpoint {
+                    return Err(FalError::Api {
+                        status_code: 404,
+                        message: format!(
+                            "Mock request '{req_id}' does not belong to endpoint '{endpoint}'."
+                        ),
+                    });
+                }
+                if job.cancelled {
+                    return Err(FalError::Api {
+                        status_code: 400,
+                        message: format!("Mock request '{req_id}' was cancelled."),
+                    });
+                }
+                if job.status != QueueStatus::Completed {
+                    return Err(FalError::Api {
+                        status_code: 400,
+                        message: format!("Mock request '{req_id}' is not yet completed."),
+                    });
+                }
+            }
             let payload = self
                 .mock_config
                 .endpoint_fixtures
@@ -320,6 +457,7 @@ impl FalClient {
         policy: &PollPolicy,
     ) -> Result<FalJobOutput, FalError> {
         const MAX_CONSECUTIVE_TRANSIENT_ERRORS: u32 = 5;
+        let _ = self.validated_mode()?;
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
@@ -328,8 +466,10 @@ impl FalClient {
             .checked_add(policy.timeout)
             .unwrap_or_else(|| started + Duration::from_secs(86_400));
         let deadline = tokio::time::Instant::from_std(deadline_std);
+        let max_attempts = policy.normalized_max_attempts();
         let mut attempts: u32 = 0;
         let mut consecutive_transient_errors: u32 = 0;
+        let mut final_check_scheduled = false;
 
         loop {
             if attempts > 0 && tokio::time::Instant::now() >= deadline {
@@ -364,8 +504,8 @@ impl FalClient {
                         error = %err,
                         "Transient fal status poll error; retrying within backoff policy"
                     );
-                    if let Some(max_attempts) = policy.max_attempts
-                        && attempts >= max_attempts
+                    if let Some(limit) = max_attempts
+                        && attempts >= limit
                     {
                         return Err(FalError::Timeout {
                             endpoint_id: endpoint.to_owned(),
@@ -374,18 +514,18 @@ impl FalClient {
                         });
                     }
                     let now = tokio::time::Instant::now();
-                    if now >= deadline {
+                    let remaining = deadline.saturating_duration_since(now);
+                    let raw_delay = policy.delay_for_attempt(attempts - 1);
+                    let Some(sleep_dur) =
+                        compute_bounded_poll_sleep(raw_delay, remaining, &mut final_check_scheduled)
+                    else {
                         return Err(FalError::Timeout {
                             endpoint_id: endpoint.to_owned(),
                             request_id: req_id.to_owned(),
                             attempts,
                         });
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    let delay = policy.delay_for_attempt(attempts - 1).min(remaining);
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
+                    };
+                    tokio::time::sleep(sleep_dur).await;
                     continue;
                 }
                 Ok(Err(err)) => return Err(err),
@@ -404,16 +544,63 @@ impl FalClient {
                         .response_url
                         .as_deref()
                         .or(response_url_hint);
-                    let result_fut = self.result_with_url_hint(endpoint, req_id, result_url_hint);
-                    let data = match tokio::time::timeout_at(deadline, result_fut).await {
-                        Ok(Ok(data)) => data,
-                        Ok(Err(err)) => return Err(err),
-                        Err(_) => {
-                            return Err(FalError::Timeout {
-                                endpoint_id: endpoint.to_owned(),
-                                request_id: req_id.to_owned(),
-                                attempts,
-                            });
+                    let mut result_transient_errors: u32 = 0;
+                    let mut result_final_check = false;
+                    let data = loop {
+                        let result_fut =
+                            self.result_with_url_hint(endpoint, req_id, result_url_hint);
+                        match tokio::time::timeout_at(deadline, result_fut).await {
+                            Ok(Ok(data)) => break data,
+                            Ok(Err(err)) if is_transient_poll_error(&err) => {
+                                result_transient_errors += 1;
+                                if result_transient_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                                    return Err(FalError::ResultRetrievalFailed {
+                                        endpoint_id: endpoint.to_owned(),
+                                        request_id: req_id.to_owned(),
+                                        message: err.to_string(),
+                                    });
+                                }
+                                tracing::warn!(
+                                    endpoint_id = %endpoint,
+                                    request_id = %req_id,
+                                    retry = result_transient_errors,
+                                    error = %err,
+                                    "Transient fal result retrieval error after COMPLETED; retrying"
+                                );
+                                let now = tokio::time::Instant::now();
+                                let remaining = deadline.saturating_duration_since(now);
+                                let raw_delay =
+                                    policy.delay_for_attempt(result_transient_errors - 1);
+                                let Some(sleep_dur) = compute_bounded_poll_sleep(
+                                    raw_delay,
+                                    remaining,
+                                    &mut result_final_check,
+                                ) else {
+                                    return Err(FalError::ResultRetrievalFailed {
+                                        endpoint_id: endpoint.to_owned(),
+                                        request_id: req_id.to_owned(),
+                                        message: format!(
+                                            "deadline exhausted retrying result fetch: {err}"
+                                        ),
+                                    });
+                                };
+                                tokio::time::sleep(sleep_dur).await;
+                            }
+                            Ok(Err(err)) => {
+                                return Err(FalError::ResultRetrievalFailed {
+                                    endpoint_id: endpoint.to_owned(),
+                                    request_id: req_id.to_owned(),
+                                    message: err.to_string(),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(FalError::ResultRetrievalFailed {
+                                    endpoint_id: endpoint.to_owned(),
+                                    request_id: req_id.to_owned(),
+                                    message: "deadline expired while fetching completed result"
+                                        .to_owned(),
+                                });
+                            }
                         }
                     };
                     let elapsed_ms =
@@ -436,8 +623,8 @@ impl FalClient {
                     });
                 }
                 QueueStatus::InQueue | QueueStatus::InProgress | QueueStatus::Unknown => {
-                    if let Some(max_attempts) = policy.max_attempts
-                        && attempts >= max_attempts
+                    if let Some(limit) = max_attempts
+                        && attempts >= limit
                     {
                         return Err(FalError::Timeout {
                             endpoint_id: endpoint.to_owned(),
@@ -446,25 +633,18 @@ impl FalClient {
                         });
                     }
                     let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        return Err(FalError::Timeout {
-                            endpoint_id: endpoint.to_owned(),
-                            request_id: req_id.to_owned(),
-                            attempts,
-                        });
-                    }
                     let remaining = deadline.saturating_duration_since(now);
-                    let delay = policy.delay_for_attempt(attempts - 1).min(remaining);
-                    if delay >= remaining {
+                    let raw_delay = policy.delay_for_attempt(attempts - 1);
+                    let Some(sleep_dur) =
+                        compute_bounded_poll_sleep(raw_delay, remaining, &mut final_check_scheduled)
+                    else {
                         return Err(FalError::Timeout {
                             endpoint_id: endpoint.to_owned(),
                             request_id: req_id.to_owned(),
                             attempts,
                         });
-                    }
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
+                    };
+                    tokio::time::sleep(sleep_dur).await;
                 }
             }
         }
@@ -566,9 +746,16 @@ impl FalClient {
     /// while streaming (never buffering unbounded responses into memory) and rejecting non-public
     /// / insecure SSRF destinations.
     pub async fn download_output(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, FalError> {
-        if self.mode() == FalMode::Mock {
+        let mode = self.validated_mode()?;
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
-            let bytes = self.mock_config.fixture_bytes.clone();
+            let bytes = if self.mock_config.fixture_bytes == DEFAULT_MOCK_MP4_BYTES
+                && url.trim().to_ascii_lowercase().ends_with(".png")
+            {
+                DEFAULT_MOCK_PNG_BYTES.to_vec()
+            } else {
+                self.mock_config.fixture_bytes.clone()
+            };
             if bytes.len() > max_bytes {
                 return Err(FalError::OutputTooLarge {
                     actual_bytes: bytes.len(),
@@ -683,22 +870,59 @@ impl FalClient {
 
     /// Cancels an in-flight queue request via `PUT {queue_base_url}/{endpoint_id}/requests/{request_id}/cancel`.
     pub async fn cancel(&self, endpoint_id: &str, request_id: &str) -> Result<(), FalError> {
-        self.cancel_with_url_hint(endpoint_id, request_id, None)
+        self.cancel_with_outcome(endpoint_id, request_id)
+            .await
+            .map(|_| ())
+    }
+
+    /// Cancels an in-flight queue request and returns a typed [`CancelOutcome`] distinguishing
+    /// active cancellation from an already-terminal provider state.
+    pub async fn cancel_with_outcome(
+        &self,
+        endpoint_id: &str,
+        request_id: &str,
+    ) -> Result<CancelOutcome, FalError> {
+        self.cancel_with_url_hint_outcome(endpoint_id, request_id, None)
             .await
     }
 
-    async fn cancel_with_url_hint(
+    async fn cancel_with_url_hint_outcome(
         &self,
         endpoint_id: &str,
         request_id: &str,
         cancel_url_hint: Option<&str>,
-    ) -> Result<(), FalError> {
+    ) -> Result<CancelOutcome, FalError> {
+        let mode = self.validated_mode()?;
         let endpoint = validate_endpoint_id(endpoint_id)?;
         let req_id = validate_request_id(request_id)?;
 
-        if self.mode() == FalMode::Mock {
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
-            return Ok(());
+            let mut jobs = self
+                .mock_state
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(job) = jobs.get_mut(req_id) else {
+                return Err(FalError::Api {
+                    status_code: 404,
+                    message: format!("Mock request '{req_id}' not found."),
+                });
+            };
+            if job.endpoint_id != endpoint {
+                return Err(FalError::Api {
+                    status_code: 404,
+                    message: format!(
+                        "Mock request '{req_id}' does not belong to endpoint '{endpoint}'."
+                    ),
+                });
+            }
+            if job.status == QueueStatus::Completed || job.cancelled {
+                return Ok(CancelOutcome::AlreadyTerminal);
+            }
+            job.cancelled = true;
+            job.status = QueueStatus::Failed;
+            return Ok(CancelOutcome::Cancelled);
         }
 
         let (queue_base, api_key) = self.ready_queue()?;
@@ -714,33 +938,52 @@ impl FalClient {
             .map_err(|err| FalError::Http(err.to_string()))?;
 
         let status = response.status().as_u16();
-        if (200..300).contains(&status) || status == 400 || status == 404 {
-            return Ok(());
+        let text = response.text();
+        if (200..300).contains(&status) {
+            return Ok(CancelOutcome::Cancelled);
+        }
+        if matches!(status, 400 | 404) && is_terminal_cancel_response(status, &text) {
+            return Ok(CancelOutcome::AlreadyTerminal);
         }
         Err(FalError::Api {
             status_code: status,
-            message: truncate_body(&response.text()),
+            message: truncate_body(&text),
         })
     }
 
     /// Deletes stored request payloads immediately after download via
     /// `DELETE {api_base_url}/models/requests/{request_id}/payloads` for privacy hygiene.
     ///
-    /// Treats `404` as `AlreadyDeleted` and `400` (request still running; CDN lifecycle header
-    /// still expires objects after 1 hour) as `StillRunningDeferred` — matching `gifs/fal-client.ts`.
+    /// Treats `404` as `AlreadyDeleted` and `400` responses indicating the request is still
+    /// running as `StillRunningDeferred`. Unrelated `400` responses return [`FalError::Api`].
     pub async fn delete_request_payload(
         &self,
         request_id: &str,
     ) -> Result<DeletePayloadOutcome, FalError> {
+        let mode = self.validated_mode()?;
         let req_id = validate_request_id(request_id)?;
 
-        if self.mode() == FalMode::Mock {
+        if mode == FalMode::Mock {
             self.sleep_mock_delay().await;
-            self.mock_state
-                .deleted_requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(req_id.to_owned());
+            {
+                let mut jobs = self
+                    .mock_state
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                jobs.remove(req_id);
+            }
+            {
+                let mut deleted = self
+                    .mock_state
+                    .deleted_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while deleted.len() >= MAX_MOCK_HISTORY {
+                    deleted.pop_front();
+                }
+                deleted.push_back(req_id.to_owned());
+            }
             return Ok(DeletePayloadOutcome::MockNoop);
         }
 
@@ -755,14 +998,45 @@ impl FalClient {
             .map_err(|err| FalError::Http(err.to_string()))?;
 
         let status = response.status().as_u16();
+        let text = response.text();
         match status {
             200..=299 => Ok(DeletePayloadOutcome::Deleted),
             404 => Ok(DeletePayloadOutcome::AlreadyDeleted),
-            400 => Ok(DeletePayloadOutcome::StillRunningDeferred),
+            400 if is_still_running_delete_response(&text) => {
+                Ok(DeletePayloadOutcome::StillRunningDeferred)
+            }
             _ => Err(FalError::Api {
                 status_code: status,
-                message: truncate_body(&response.text()),
+                message: truncate_body(&text),
             }),
+        }
+    }
+
+    /// Deletes stored request payloads with bounded retries when the provider reports
+    /// [`DeletePayloadOutcome::StillRunningDeferred`].
+    pub async fn delete_request_payload_with_retry(
+        &self,
+        request_id: &str,
+        max_retries: u32,
+        retry_delay: Duration,
+    ) -> Result<DeletePayloadOutcome, FalError> {
+        let mut attempt = 0u32;
+        loop {
+            let outcome = self.delete_request_payload(request_id).await?;
+            match outcome {
+                DeletePayloadOutcome::Deleted
+                | DeletePayloadOutcome::AlreadyDeleted
+                | DeletePayloadOutcome::MockNoop => return Ok(outcome),
+                DeletePayloadOutcome::StillRunningDeferred => {
+                    if attempt >= max_retries {
+                        return Ok(DeletePayloadOutcome::StillRunningDeferred);
+                    }
+                    attempt += 1;
+                    if !retry_delay.is_zero() {
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                }
+            }
         }
     }
 
@@ -774,6 +1048,17 @@ impl FalClient {
         routes: &[ModelRoute],
         options: &ChainOptions,
     ) -> Result<ChainOutcome, FalError> {
+        self.execute_model_chain_internal(routes, options, options.cleanup_request_payloads)
+            .await
+    }
+
+    pub(crate) async fn execute_model_chain_internal(
+        &self,
+        routes: &[ModelRoute],
+        options: &ChainOptions,
+        cleanup_successful_payload: bool,
+    ) -> Result<ChainOutcome, FalError> {
+        let _ = self.validated_mode()?;
         if routes.is_empty() {
             return Err(FalError::InvalidRequest(
                 "model route chain must contain at least one ModelRoute".to_owned(),
@@ -787,6 +1072,11 @@ impl FalClient {
         let mut failed_attempts = Vec::new();
 
         for (index, route) in routes.iter().enumerate() {
+            let mut in_flight_guard = InFlightJobGuard {
+                client: self.clone(),
+                active: None,
+                cleanup_payload: options.cleanup_request_payloads,
+            };
             let mut submitted_request_id: Option<String> = None;
             let mut submitted_cancel_url: Option<String> = None;
             let poll_policy = route.poll_policy.as_ref().unwrap_or(&default_policy);
@@ -795,13 +1085,32 @@ impl FalClient {
                 let submission = self.submit(&route.endpoint_id, &route.input).await?;
                 submitted_request_id = Some(submission.request_id.clone());
                 submitted_cancel_url = submission.cancel_url.clone();
+                in_flight_guard.active = Some((
+                    route.endpoint_id.clone(),
+                    submission.request_id.clone(),
+                    submission.cancel_url.clone(),
+                ));
                 self.poll_submission(&route.endpoint_id, &submission, poll_policy)
                     .await
             }
             .await;
 
+            // Attempt completed (success or error); disarm drop guard and run explicit cleanup.
+            in_flight_guard.active = None;
+
+            // Never fall back or destroy completed output when submission outcome is unknown or
+            // result retrieval failed after COMPLETED.
+            match &attempt_res {
+                Err(FalError::SubmissionOutcomeUnknown { .. })
+                | Err(FalError::ResultRetrievalFailed { .. }) => {
+                    return Err(attempt_res.unwrap_err());
+                }
+                _ => {}
+            }
+
             // Cancel still-running jobs (timeout / transport / API poll errors) BEFORE falling
             // back to another route so fal.ai does not continue running and double-billing both.
+            let has_next_route = index + 1 < routes.len();
             if let Err(ref err) = attempt_res
                 && matches!(
                     err,
@@ -809,27 +1118,56 @@ impl FalClient {
                 )
                 && let Some(ref req_id) = submitted_request_id
                 && let Err(cancel_err) = self
-                    .cancel_with_url_hint(&route.endpoint_id, req_id, submitted_cancel_url.as_deref())
+                    .cancel_with_url_hint_outcome(
+                        &route.endpoint_id,
+                        req_id,
+                        submitted_cancel_url.as_deref(),
+                    )
                     .await
             {
                 tracing::warn!(
                     route = %route.name,
                     request_id = %req_id,
                     error = %cancel_err,
-                    "Failed to cancel timed-out/aborted fal job before fallback"
+                    "Failed to confirm cancellation of timed-out/aborted fal job before fallback"
                 );
+                if has_next_route {
+                    return Err(FalError::CancellationUnconfirmed {
+                        endpoint_id: route.endpoint_id.clone(),
+                        request_id: req_id.clone(),
+                        cause: err.to_string(),
+                        cancel_error: cancel_err.to_string(),
+                    });
+                }
             }
 
-            if options.cleanup_request_payloads
-                && let Some(ref req_id) = submitted_request_id
-                && let Err(cleanup_err) = self.delete_request_payload(req_id).await
-            {
-                tracing::warn!(
-                    route = %route.name,
-                    request_id = %req_id,
-                    error = %cleanup_err,
-                    "Failed to delete fal request payload during cleanup"
-                );
+            let should_cleanup = match &attempt_res {
+                Ok(_) => cleanup_successful_payload,
+                Err(_) => options.cleanup_request_payloads,
+            };
+            if should_cleanup && let Some(ref req_id) = submitted_request_id {
+                match self.delete_request_payload(req_id).await {
+                    Ok(
+                        DeletePayloadOutcome::Deleted
+                        | DeletePayloadOutcome::AlreadyDeleted
+                        | DeletePayloadOutcome::MockNoop,
+                    ) => {}
+                    Ok(DeletePayloadOutcome::StillRunningDeferred) => {
+                        tracing::warn!(
+                            route = %route.name,
+                            request_id = %req_id,
+                            "fal request payload deletion deferred because request is still running"
+                        );
+                    }
+                    Err(cleanup_err) => {
+                        tracing::warn!(
+                            route = %route.name,
+                            request_id = %req_id,
+                            error = %cleanup_err,
+                            "Failed to delete fal request payload during cleanup"
+                        );
+                    }
+                }
             }
 
             match attempt_res {
@@ -966,6 +1304,80 @@ fn is_transient_poll_error(err: &FalError) -> bool {
                 ..
             }
     )
+}
+
+fn compute_bounded_poll_sleep(
+    raw_delay: Duration,
+    remaining: Duration,
+    final_check_scheduled: &mut bool,
+) -> Option<Duration> {
+    if remaining.is_zero() {
+        return None;
+    }
+    if raw_delay < remaining {
+        return Some(raw_delay);
+    }
+    if *final_check_scheduled || remaining <= Duration::from_millis(10) {
+        return None;
+    }
+    *final_check_scheduled = true;
+    Some((remaining / 2).max(Duration::from_millis(1)))
+}
+
+fn is_terminal_cancel_response(status: u16, body: &str) -> bool {
+    let lower = body.trim().to_ascii_lowercase();
+    if status == 404 {
+        return lower.is_empty()
+            || lower.contains("not found")
+            || lower.contains("already")
+            || lower.contains("completed")
+            || lower.contains("cancel");
+    }
+    lower.contains("already completed")
+        || lower.contains("already canceled")
+        || lower.contains("already cancelled")
+        || lower.contains("cannot cancel")
+        || lower.contains("cannot be canceled")
+        || lower.contains("cannot be cancelled")
+        || lower.contains("already finished")
+        || lower.contains("already terminal")
+        || lower.contains("not in queue")
+}
+
+fn is_still_running_delete_response(body: &str) -> bool {
+    let lower = body.trim().to_ascii_lowercase();
+    lower.contains("still running")
+        || lower.contains("in progress")
+        || lower.contains("in_progress")
+        || lower.contains("in_queue")
+        || lower.contains("queued")
+        || lower.contains("not completed")
+        || lower.contains("running")
+}
+
+struct InFlightJobGuard {
+    client: FalClient,
+    active: Option<(String, String, Option<String>)>,
+    cleanup_payload: bool,
+}
+
+impl Drop for InFlightJobGuard {
+    fn drop(&mut self) {
+        if let Some((endpoint_id, request_id, cancel_url)) = self.active.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            let cleanup_payload = self.cleanup_payload;
+            handle.spawn(async move {
+                let _ = client
+                    .cancel_with_url_hint_outcome(&endpoint_id, &request_id, cancel_url.as_deref())
+                    .await;
+                if cleanup_payload {
+                    let _ = client.delete_request_payload(&request_id).await;
+                }
+            });
+        }
+    }
 }
 
 fn validate_same_origin_url(base_url: &str, candidate: &str) -> Option<Url> {

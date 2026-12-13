@@ -56,4 +56,48 @@ pub enum FalError {
     /// Output processing callback failed after generation succeeded.
     #[error("pipeline output handler error: {0}")]
     OutputHandler(String),
+
+    /// Submission transport or response decoding failed ambiguously; fal.ai may have already
+    /// accepted and started billing the job, so automatic fallback is halted.
+    #[error("fal submission outcome unknown for '{endpoint_id}': {message}")]
+    SubmissionOutcomeUnknown {
+        endpoint_id: String,
+        message: String,
+    },
+
+    /// The remote fal job reached `COMPLETED`, but fetching its result payload failed even after
+    /// transient retries; automatic regeneration is halted so the completed generation is not lost.
+    #[error("fal job '{request_id}' on '{endpoint_id}' completed, but result retrieval failed: {message}")]
+    ResultRetrievalFailed {
+        endpoint_id: String,
+        request_id: String,
+        message: String,
+    },
+
+    /// Cancelling an in-flight fal job before falling back could not be confirmed; fallback is
+    /// halted to prevent concurrent duplicate billable generations.
+    #[error("failed to confirm cancellation of fal job '{request_id}' on '{endpoint_id}' after '{cause}': {cancel_error}")]
+    CancellationUnconfirmed {
+        endpoint_id: String,
+        request_id: String,
+        cause: String,
+        cancel_error: String,
+    },
+
+    /// Credit ledger commit failed with an unknown settlement outcome (e.g. lost ACK); the
+    /// reservation was intentionally NOT released and requires idempotent reconciliation.
+    #[error("credit commit outcome unknown for reservation '{reservation_id}': {message}")]
+    CreditCommitUnknown {
+        reservation_id: String,
+        message: String,
+    },
+
+    /// Both the primary pipeline operation and releasing its credit reservation failed;
+    /// `reservation_id` is preserved so callers can enqueue durable remediation.
+    #[error("pipeline failed ('{primary_error}') and releasing reservation '{reservation_id}' also failed: {release_error}")]
+    CompensationFailed {
+        primary_error: String,
+        reservation_id: String,
+        release_error: String,
+    },
 }

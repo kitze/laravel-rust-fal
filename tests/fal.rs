@@ -1,13 +1,16 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use laravel::http::client;
 use laravel::testing::prelude::*;
 use laravel_rust_fal::{
-    ChainOptions, CreditHoldContext, CreditLedgerHook, CreditSettlement, DEFAULT_MOCK_MP4_BYTES,
-    DeletePayloadOutcome, FalClient, FalConfig, FalError, FalMode, FalPipelineRequest,
+    CancelOutcome, ChainOptions, CreditCommitError, CreditHoldContext, CreditLedgerHook,
+    CreditSettlement, DEFAULT_MOCK_MP4_BYTES, DEFAULT_MOCK_PNG_BYTES, DeletePayloadOutcome,
+    EphemeralUploadCleaner, FalClient, FalConfig, FalError, FalMode, FalPipelineRequest,
     FalPipelineRunner, FalServiceProvider, HEADER_OBJECT_LIFECYCLE, HEADER_STORE_IO, HookFuture,
-    MockConfig, ModelRoute, PollPolicy, RecordingCreditLedger, RecordingUploadCleaner,
-    extract_video_url, validate_endpoint_id, validate_request_id,
+    MockConfig, ModelRoute, OwnedFalPipelineRunner, PollPolicy, QueueStatusResponse,
+    RecordingCreditLedger, RecordingUploadCleaner, extract_video_url, validate_endpoint_id,
+    validate_request_id,
 };
 use serde_json::json;
 
@@ -605,4 +608,566 @@ async fn pipeline_cleans_up_ephemeral_uploads_on_reserve_failure_and_rejects_non
     assert_eq!(cleaner2.deleted_keys(), vec!["selfies/u2/neg.jpg"]);
 
     Ok(())
+}
+
+#[test]
+fn deserializes_nullable_logs_validates_modes_and_normalizes_poll_delays() {
+    // Nullable, missing, empty, and populated logs in QueueStatusResponse.
+    let missing: QueueStatusResponse =
+        serde_json::from_str(r#"{"status":"COMPLETED"}"#).unwrap();
+    assert!(missing.logs.is_empty());
+    let null_logs: QueueStatusResponse =
+        serde_json::from_str(r#"{"status":"COMPLETED","logs":null}"#).unwrap();
+    assert!(null_logs.logs.is_empty());
+    let empty_logs: QueueStatusResponse =
+        serde_json::from_str(r#"{"status":"COMPLETED","logs":[]}"#).unwrap();
+    assert!(empty_logs.logs.is_empty());
+    let populated: QueueStatusResponse = serde_json::from_str(
+        r#"{"status":"IN_PROGRESS","logs":[{"message":"rendering","level":"INFO"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(populated.logs.len(), 1);
+    assert_eq!(populated.logs[0].message, "rendering");
+
+    // Strict mode parsing rejects typos and empty values.
+    assert_eq!(FalMode::try_parse("live"), Ok(FalMode::Live));
+    assert_eq!(FalMode::try_parse("MOCK"), Ok(FalMode::Mock));
+    assert!(FalMode::try_parse("mokc").is_err());
+    assert!(FalMode::try_parse("").is_err());
+
+    let mut bad_cfg = FalConfig::live("key_123");
+    bad_cfg.mode = "mokc".into();
+    assert!(matches!(
+        FalClient::try_new(bad_cfg),
+        Err(FalError::InvalidConfig(_))
+    ));
+
+    // Zero, sub-millisecond, and NaN poll policies remain positive and finite.
+    let clamped = PollPolicy::default().with_backoff_multiplier(f64::NAN);
+    assert!(clamped.backoff_multiplier.is_finite());
+}
+
+#[tokio::test]
+async fn poll_normalizes_zero_subms_and_nan_policies() {
+    let fal = FalClient::mock_with(MockConfig::default().with_polls_before_complete(1));
+
+    for policy in [
+        PollPolicy::default().with_delays(Duration::ZERO, Duration::ZERO),
+        PollPolicy::default().with_delays(Duration::from_micros(500), Duration::from_millis(5)),
+        PollPolicy {
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            backoff_multiplier: f64::NAN,
+            timeout: Duration::from_secs(2),
+            max_attempts: Some(0),
+            include_logs: false,
+        },
+    ] {
+        let sub = fal.submit("fal-ai/norm", &json!({})).await.unwrap();
+        let res = fal.poll_until_ready("fal-ai/norm", &sub.request_id, &policy).await;
+        if policy.max_attempts == Some(0) {
+            // Normalized to max_attempts = 1 -> 1 IN_PROGRESS attempt then Timeout.
+            assert!(matches!(res, Err(FalError::Timeout { attempts: 1, .. })));
+        } else {
+            assert_eq!(res.unwrap().attempts, 2);
+        }
+        fal.delete_request_payload(&sub.request_id).await.unwrap();
+    }
+}
+
+#[laravel::test(app = create_live_app)]
+async fn ambiguous_submit_halts_fallback_and_result_503_retries_without_regenerating(
+    app: Application,
+) -> laravel::Result<()> {
+    // 1. HTTP 200 with malformed submission JSON must return SubmissionOutcomeUnknown and NOT submit fallback.
+    let http1 = client::fake()
+        .with(
+            "https://queue.fal.run/fal-ai/model-a",
+            client::response().status(200).body("{not valid json"),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/model-b",
+            client::response()
+                .status(200)
+                .json(json!({ "request_id": "should-never-run" })),
+        );
+
+    let fal = app.resolve::<FalClient>().await;
+    let err = fal
+        .execute_model_chain(
+            &[
+                ModelRoute::new("primary", "fal-ai/model-a", json!({})),
+                ModelRoute::new("fallback", "fal-ai/model-b", json!({})),
+            ],
+            &ChainOptions::default(),
+        )
+        .await
+        .expect_err("ambiguous submit must halt fallback");
+    assert!(matches!(err, FalError::SubmissionOutcomeUnknown { .. }));
+    assert!(
+        !http1
+            .recorded()
+            .iter()
+            .any(|(req, _)| req.url().contains("model-b")),
+        "fallback model must NOT be submitted after ambiguous primary submit"
+    );
+
+    // 2. COMPLETED followed by result 503 -> 200 succeeds with 1 submission, 2 result calls, 0 cancels/fallbacks.
+    let http2 = client::fake()
+        .with(
+            "https://queue.fal.run/fal-ai/model-c",
+            client::response()
+                .status(200)
+                .json(json!({ "request_id": "req-c-1" })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/model-c/requests/req-c-1/status?logs=0",
+            client::response()
+                .status(200)
+                .json(json!({ "status": "COMPLETED" })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/model-c/requests/req-c-1",
+            client::sequence()
+                .push(client::response().status(503).body("temporarily unavailable"))
+                .push(client::response().status(200).json(json!({ "ok": true }))),
+        )
+        .with(
+            "https://api.fal.ai/v1/models/requests/req-c-1/payloads",
+            client::response().status(200).json(json!({ "deleted": true })),
+        );
+
+    let outcome = fal
+        .execute_model_chain(
+            &[
+                ModelRoute::new("c", "fal-ai/model-c", json!({})).with_poll_policy(
+                    PollPolicy::default()
+                        .with_delays(Duration::from_millis(5), Duration::from_millis(10))
+                        .with_timeout(Duration::from_secs(5)),
+                ),
+                ModelRoute::new("d", "fal-ai/model-d", json!({})),
+            ],
+            &ChainOptions::default(),
+        )
+        .await
+        .expect("transient 503 on result must retry and succeed");
+    assert_eq!(outcome.route_name, "c");
+    assert!(!outcome.fallback_used);
+    assert_eq!(outcome.data, json!({ "ok": true }));
+    let rec2 = http2.recorded();
+    assert_eq!(
+        rec2.iter()
+            .filter(|(r, _)| r.url() == "https://queue.fal.run/fal-ai/model-c")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rec2.iter()
+            .filter(|(r, _)| r.url() == "https://queue.fal.run/fal-ai/model-c/requests/req-c-1")
+            .count(),
+        2
+    );
+    assert!(!rec2.iter().any(|(r, _)| r.url().contains("/cancel")));
+    assert!(!rec2.iter().any(|(r, _)| r.url().contains("model-d")));
+
+    Ok(())
+}
+
+#[laravel::test(app = create_live_app)]
+async fn unconfirmed_cancel_halts_fallback_and_delete_distinguishes_400_and_retries(
+    app: Application,
+) -> laravel::Result<()> {
+    let fal = app.resolve::<FalClient>().await;
+
+    // 1. Unrelated HTTP 400 on cancel must NOT be treated as terminal and must halt fallback.
+    let http1 = client::fake()
+        .with(
+            "https://queue.fal.run/fal-ai/slow-a",
+            client::response()
+                .status(200)
+                .json(json!({ "request_id": "req-slow-1" })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/slow-a/requests/req-slow-1/status?logs=0",
+            client::response()
+                .status(200)
+                .json(json!({ "status": "IN_PROGRESS" })),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/slow-a/requests/req-slow-1/cancel",
+            client::response().status(400).body("invalid header"),
+        );
+
+    let err = fal
+        .execute_model_chain(
+            &[
+                ModelRoute::new("a", "fal-ai/slow-a", json!({})).with_poll_policy(
+                    PollPolicy::default()
+                        .with_delays(Duration::from_millis(1), Duration::from_millis(2))
+                        .with_max_attempts(1),
+                ),
+                ModelRoute::new("b", "fal-ai/slow-b", json!({})),
+            ],
+            &ChainOptions::default(),
+        )
+        .await
+        .expect_err("unconfirmed cancel must halt fallback");
+    assert!(matches!(err, FalError::CancellationUnconfirmed { .. }));
+    assert!(
+        !http1
+            .recorded()
+            .iter()
+            .any(|(r, _)| r.url().contains("slow-b"))
+    );
+
+    // 2. HTTP 400 "already completed" on cancel is classified as AlreadyTerminal.
+    let _http2 = client::fake()
+        .with(
+            "https://queue.fal.run/fal-ai/done/requests/req-done/cancel",
+            client::response()
+                .status(400)
+                .body("Request already completed"),
+        )
+        .with(
+            "https://api.fal.ai/v1/models/requests/req-retry/payloads",
+            client::sequence()
+                .push(client::response().status(400).body("request still running"))
+                .push(client::response().status(200).json(json!({ "deleted": true }))),
+        )
+        .with(
+            "https://api.fal.ai/v1/models/requests/req-bad400/payloads",
+            client::response().status(400).body("malformed auth header"),
+        );
+
+    assert_eq!(
+        fal.cancel_with_outcome("fal-ai/done", "req-done").await?,
+        CancelOutcome::AlreadyTerminal
+    );
+    assert_eq!(
+        fal.delete_request_payload_with_retry("req-retry", 2, Duration::from_millis(1))
+            .await?,
+        DeletePayloadOutcome::Deleted
+    );
+    assert!(matches!(
+        fal.delete_request_payload("req-bad400").await,
+        Err(FalError::Api {
+            status_code: 400,
+            ..
+        })
+    ));
+
+    // 3. Polling with initial_delay > timeout still performs a bounded final check before deadline.
+    let _http3 = client::fake()
+        .with(
+            "https://queue.fal.run/fal-ai/fast/requests/req-fast/status?logs=0",
+            client::sequence()
+                .push(client::response().status(200).json(json!({ "status": "IN_PROGRESS" })))
+                .push(client::response().status(200).json(json!({ "status": "COMPLETED" }))),
+        )
+        .with(
+            "https://queue.fal.run/fal-ai/fast/requests/req-fast",
+            client::response().status(200).json(json!({ "done": 1 })),
+        );
+
+    let tight_policy = PollPolicy::default()
+        .with_delays(Duration::from_secs(10), Duration::from_secs(10))
+        .with_timeout(Duration::from_millis(250));
+    let output = fal
+        .poll_until_ready("fal-ai/fast", "req-fast", &tight_policy)
+        .await
+        .expect("bounded final check should succeed within deadline");
+    assert_eq!(output.attempts, 2);
+
+    // 4. Invalid mode on FalClient::new refuses to issue any HTTP request.
+    let http4 = client::fake();
+    let mut bad_cfg = FalConfig::live("fal_key");
+    bad_cfg.mode = "mokc".into();
+    let bad_client = FalClient::new(bad_cfg);
+    assert!(matches!(
+        bad_client.submit("fal-ai/any", &json!({})).await,
+        Err(FalError::InvalidConfig(_))
+    ));
+    assert!(http4.recorded().is_empty());
+
+    Ok(())
+}
+
+struct AmbiguousCommitLedger {
+    events: Mutex<Vec<String>>,
+}
+
+impl CreditLedgerHook for AmbiguousCommitLedger {
+    fn reserve<'a>(&'a self, ctx: &'a CreditHoldContext) -> HookFuture<'a, Result<String, String>> {
+        let id = format!("res_{}", ctx.job_id);
+        Box::pin(async move {
+            self.events.lock().unwrap().push(format!("reserve:{id}"));
+            Ok(id)
+        })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _settlement: &'a CreditSettlement,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("ack lost".to_owned()) })
+    }
+
+    fn commit_checked<'a>(
+        &'a self,
+        settlement: &'a CreditSettlement,
+    ) -> HookFuture<'a, Result<(), CreditCommitError>> {
+        let id = settlement.reservation_id.clone();
+        Box::pin(async move {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("commit_persisted_ack_lost:{id}"));
+            Err(CreditCommitError::OutcomeUnknown(
+                "connection reset after commit".to_owned(),
+            ))
+        })
+    }
+
+    fn release<'a>(
+        &'a self,
+        reservation_id: &'a str,
+        _reason: &'a str,
+    ) -> HookFuture<'a, Result<(), String>> {
+        let id = reservation_id.to_owned();
+        Box::pin(async move {
+            self.events.lock().unwrap().push(format!("release:{id}"));
+            Ok(())
+        })
+    }
+}
+
+struct FailingCompensationLedger;
+
+impl CreditLedgerHook for FailingCompensationLedger {
+    fn reserve<'a>(&'a self, ctx: &'a CreditHoldContext) -> HookFuture<'a, Result<String, String>> {
+        let id = format!("res_{}", ctx.job_id);
+        Box::pin(async move { Ok(id) })
+    }
+
+    fn commit<'a>(
+        &'a self,
+        _settlement: &'a CreditSettlement,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn release<'a>(
+        &'a self,
+        _reservation_id: &'a str,
+        _reason: &'a str,
+    ) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("ledger unreachable".to_owned()) })
+    }
+}
+
+struct FailingUploadCleaner;
+
+impl EphemeralUploadCleaner for FailingUploadCleaner {
+    fn delete_upload<'a>(&'a self, _object_key: &'a str) -> HookFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("r2 timeout".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn pipeline_defers_payload_delete_handles_ambiguous_commit_compensation_and_cancellation() {
+    // 1. Verify payload deletion happens AFTER process_output runs!
+    let fal = FalClient::mock_with(MockConfig::default());
+    let credits = RecordingCreditLedger::new();
+    let cleaner = RecordingUploadCleaner::default();
+    let runner = FalPipelineRunner::new(&fal, &credits, &cleaner);
+
+    let fal_check = fal.clone();
+    let outcome = runner
+        .run(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u1".into(),
+                    job_id: "j_order".into(),
+                    credits: 1,
+                    idempotency_key: "k_order".into(),
+                },
+                routes: vec![ModelRoute::new("m", "fal-ai/m", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["tmp/a.jpg".into()],
+            },
+            move |chain| {
+                let fal_inner = fal_check.clone();
+                let req_id = chain.request_id.clone();
+                async move {
+                    // During output processing, payload must NOT have been deleted yet!
+                    assert!(
+                        !fal_inner.mock_deleted_requests().contains(&req_id),
+                        "payload must be deleted AFTER output processing, not before"
+                    );
+                    Ok("persisted".to_owned())
+                }
+            },
+        )
+        .await
+        .expect("pipeline succeeds");
+    assert_eq!(fal.mock_deleted_requests(), vec![outcome.chain.request_id]);
+
+    // 2. Ambiguous commit failure must NOT call release().
+    let ambig_ledger = AmbiguousCommitLedger {
+        events: Mutex::new(Vec::new()),
+    };
+    let ambig_runner = FalPipelineRunner::new(&fal, &ambig_ledger, &cleaner);
+    let err = ambig_runner
+        .run(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u1".into(),
+                    job_id: "j_ambig".into(),
+                    credits: 2,
+                    idempotency_key: "k_ambig".into(),
+                },
+                routes: vec![ModelRoute::new("m", "fal-ai/m", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec![],
+            },
+            |_| async { Ok("saved".to_owned()) },
+        )
+        .await
+        .expect_err("ambiguous commit returns CreditCommitUnknown");
+    assert!(matches!(
+        err,
+        FalError::CreditCommitUnknown { ref reservation_id, .. } if reservation_id == "res_j_ambig"
+    ));
+    let events = ambig_ledger.events.lock().unwrap().clone();
+    assert!(!events.iter().any(|e| e.starts_with("release:")));
+
+    // 3. Failing release returns CompensationFailed with reservation_id; failing cleaner recorded in CleanupReport.
+    let comp_runner = FalPipelineRunner::new(&fal, &FailingCompensationLedger, &FailingUploadCleaner);
+    let comp_err = comp_runner
+        .run_with_report(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u1".into(),
+                    job_id: "j_comp".into(),
+                    credits: 3,
+                    idempotency_key: "k_comp".into(),
+                },
+                routes: vec![ModelRoute::new("m", "fal-ai/m", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["tmp/fail.jpg".into()],
+            },
+            |_| async { Err::<(), String>("transcode failed".to_owned()) },
+        )
+        .await
+        .expect_err("release failure surfaces as CompensationFailed");
+    assert!(matches!(
+        comp_err,
+        FalError::CompensationFailed { ref reservation_id, .. } if reservation_id == "res_j_comp"
+    ));
+
+    let report_runner = FalPipelineRunner::new(&fal, &credits, &FailingUploadCleaner);
+    let (_, report) = report_runner
+        .run_with_report(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u1".into(),
+                    job_id: "j_rep".into(),
+                    credits: 1,
+                    idempotency_key: "k_rep".into(),
+                },
+                routes: vec![ModelRoute::new("m", "fal-ai/m", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["tmp/stuck.jpg".into()],
+            },
+            |_| async { Ok("ok".to_owned()) },
+        )
+        .await
+        .expect("generation succeeds while reporting failed upload cleanup");
+    assert!(!report.is_clean());
+    assert_eq!(report.failed_upload_keys.len(), 1);
+    assert_eq!(report.failed_upload_keys[0].0, "tmp/stuck.jpg");
+
+    // 4. Async cancellation of OwnedFalPipelineRunner triggers detached release + upload cleanup!
+    let owned_credits = Arc::new(RecordingCreditLedger::new());
+    let owned_cleaner = Arc::new(RecordingUploadCleaner::default());
+    let owned_runner = OwnedFalPipelineRunner::new(
+        fal.clone(),
+        Arc::clone(&owned_credits),
+        Arc::clone(&owned_cleaner),
+    );
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(25),
+        owned_runner.run(
+            FalPipelineRequest {
+                hold: CreditHoldContext {
+                    user_id: "u_cancel".into(),
+                    job_id: "j_cancel".into(),
+                    credits: 4,
+                    idempotency_key: "k_cancel".into(),
+                },
+                routes: vec![ModelRoute::new("m", "fal-ai/m", json!({}))],
+                chain_options: ChainOptions::default(),
+                ephemeral_upload_keys: vec!["tmp/cancelled.jpg".into()],
+            },
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok::<(), String>(())
+            },
+        ),
+    )
+    .await;
+    assert!(timed_out.is_err());
+
+    // Give the detached recovery task a moment to complete.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cancel_events = owned_credits.events();
+    assert!(cancel_events.iter().any(|e| e.starts_with("reserve:u_cancel:j_cancel:4")));
+    assert!(cancel_events.iter().any(|e| e.starts_with("release:res_j_cancel:")));
+    assert_eq!(owned_cleaner.deleted_keys(), vec!["tmp/cancelled.jpg"]);
+}
+
+#[tokio::test]
+async fn strict_mock_lifecycle_bounded_state_and_valid_png_fixture() {
+    let fal = FalClient::mock_with(MockConfig::default().with_polls_before_complete(1));
+
+    // Unknown request IDs fail instead of manufacturing jobs.
+    assert!(fal.status("fal-ai/a", "nonexistent", false).await.is_err());
+    assert!(fal.result("fal-ai/a", "nonexistent").await.is_err());
+
+    let sub = fal.submit("fal-ai/a", &json!({})).await.unwrap();
+    // Endpoint mismatch rejected.
+    assert!(fal.status("fal-ai/other", &sub.request_id, false).await.is_err());
+    // Result before completion rejected.
+    assert!(fal.result("fal-ai/a", &sub.request_id).await.is_err());
+
+    // Poll until completed, then cancel reports AlreadyTerminal, and delete removes active job.
+    let s1 = fal.status("fal-ai/a", &sub.request_id, false).await.unwrap();
+    assert_eq!(s1.status, laravel_rust_fal::QueueStatus::InProgress);
+    let s2 = fal.status("fal-ai/a", &sub.request_id, false).await.unwrap();
+    assert_eq!(s2.status, laravel_rust_fal::QueueStatus::Completed);
+    assert!(fal.result("fal-ai/a", &sub.request_id).await.is_ok());
+    assert_eq!(
+        fal.cancel_with_outcome("fal-ai/a", &sub.request_id).await.unwrap(),
+        CancelOutcome::AlreadyTerminal
+    );
+    fal.delete_request_payload(&sub.request_id).await.unwrap();
+    assert_eq!(fal.mock_active_job_count(), 0);
+
+    // Cancelling an in-progress job persists cancelled state.
+    let sub2 = fal.submit("fal-ai/a", &json!({})).await.unwrap();
+    assert_eq!(
+        fal.cancel_with_outcome("fal-ai/a", &sub2.request_id).await.unwrap(),
+        CancelOutcome::Cancelled
+    );
+    let cancelled_status = fal.status("fal-ai/a", &sub2.request_id, false).await.unwrap();
+    assert_eq!(cancelled_status.status, laravel_rust_fal::QueueStatus::Failed);
+    assert!(fal.result("fal-ai/a", &sub2.request_id).await.is_err());
+
+    // PNG mock URL returns valid PNG bytes with PNG signature.
+    let png = fal
+        .download_output("mock://fal.local/output.png", 1024)
+        .await
+        .unwrap();
+    assert_eq!(png, DEFAULT_MOCK_PNG_BYTES);
+    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 }
